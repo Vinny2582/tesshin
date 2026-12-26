@@ -7,8 +7,12 @@ Generates haiku-style poetry in the spirit of Edo-period aesthetics:
 - Cutting word (kireji) equivalent
 - mono no aware - the quiet pathos of passing things
 
-TTS uses Microsoft Edge neural TTS via the `edge_tts` package
-(voice: en-US-JennyNeural, rate: -15% slower for a gentle cadence).
+TTS:
+- Uses Microsoft Edge neural TTS via the `edge_tts` package.
+- Voice: en-US-JennyNeural (warm, gentle female).
+- Rate: -15% slower for a gentle, deliberate cadence.
+- The /audio endpoint serves the synthesized MP3; the browser player
+  autoplay handles playback.
 
 Usage:
     python3 edo_poetry.py                   # three verses to stdout
@@ -17,6 +21,8 @@ Usage:
     python3 edo_poetry.py --serve           # web server on port 9090
     python3 edo_poetry.py --verify          # assert 5-7-5, exit 0/1
 """
+
+from __future__ import annotations
 
 from __future__ import annotations
 
@@ -30,7 +36,7 @@ from dataclasses import dataclass
 from typing import List, Tuple
 
 # ---------------------------------------------------------------------------
-# Word banks: season -> {slot: [(line, kigo)]}.
+# Word banks: season -> {slot: [(line, kigo)]}
 # Lines are hand-counted; --verify checks the count at build time.
 # ---------------------------------------------------------------------------
 
@@ -101,6 +107,7 @@ _NOTES = [
     "frost writes, then erases itself",
     "the blade rusts in the using; so it was made",
 ]
+
 _GEISHA_INTRO = [
     "A verse for you, if you please.",
     "Listen, just for a moment.",
@@ -112,7 +119,6 @@ _GEISHA_OUTRO = [
     "I hope it found you well.",
     "Until next we meet.",
 ]
-
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -141,9 +147,8 @@ class Verse:
         verse_text = "; ".join(self.lines)
         return f"{intro} {verse_text}. {outro}"
 
-
 # ---------------------------------------------------------------------------
-# Generation
+# Poem generation
 # ---------------------------------------------------------------------------
 
 def generate(season: str | None = None, rng: random.Random | None = None) -> Verse:
@@ -157,20 +162,14 @@ def generate(season: str | None = None, rng: random.Random | None = None) -> Ver
         lines=(open_line, turn_line, close_line),
         season=season,
         kigo=kigo,
-        kireji=rng.choice(_KIREJI),
-        note=rng.choice(_NOTES),
+        kireji=random.choice(_KIREJI),
+        note=random.choice(_NOTES),
     )
 
-
-def generate_multiple(
-    count: int,
-    season: str | None = None,
-    rng: random.Random | None = None,
-) -> List[Verse]:
+def generate_multiple(count: int, season: str | None = None, rng: random.Random | None = None) -> List[Verse]:
     rng = rng or random
     season = season or rng.choice(list(_SEASONS))
     return [generate(season, rng) for _ in range(count)]
-
 
 # ---------------------------------------------------------------------------
 # Syllable verification (build-time gate)
@@ -196,7 +195,6 @@ def _syllables(word: str) -> int:
 def _line_syllables(line: str) -> int:
     return sum(_syllables(w) for w in line.split())
 
-
 def verify() -> bool:
     ok = True
     for season, slots in _SEASONS.items():
@@ -206,12 +204,8 @@ def verify() -> bool:
                 got = _line_syllables(text)
                 if got != want:
                     ok = False
-                    print(
-                        f"BAD {season}/{slot}: {text!r} -> {got} syllables, want {want}",
-                        file=sys.stderr,
-                    )
+                    print(f"BAD {season}/{slot}: {text!r} -> {got} syllables, want {want}", file=sys.stderr)
     return ok
-
 
 # ---------------------------------------------------------------------------
 # TTS - edge-tts neural voices
@@ -222,37 +216,31 @@ try:
 except ImportError:  # pragma: no cover
     edge_tts = None
 
-_GEISHA_VOICE = "en-US-JennyNeural"
-_GEISHA_RATE = "-15%"
-_TMP_MP3 = "/tmp/tesshin_tts.mp3"
-
+# geisha-style voice parameters
+_GEISHA_VOICE = "en-US-JennyNeural"      # warm, gentle female
+_GEISHA_RATE = "-15%"                      # slower, more deliberate
+_TMP_MP3 = "/tmp/tesshin_tts.mp3"           # temporary file for MP3 output
 
 async def _synthesize_mp3(text: str) -> None:
     communicate = edge_tts.Communicate(text, voice=_GEISHA_VOICE, rate=_GEISHA_RATE)
     await communicate.save(_TMP_MP3)
 
-
 def speak(text: str) -> None:
-    """Synthesize text as MP3 and play via ffplay when available."""
+    """Synthesize text as an MP3 and play it with ffplay when available."""
     if edge_tts is None:
         print("edge-tts not installed; install it for TTS.", file=sys.stderr)
         return
     try:
         asyncio.run(_synthesize_mp3(text))
         if subprocess.run(["which", "ffplay"], capture_output=True).returncode == 0:
-            subprocess.run(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", _TMP_MP3],
-                capture_output=True,
-            )
+            subprocess.run(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", _TMP_MP3], capture_output=True)
         else:
             print(f"TTS saved to {_TMP_MP3}", file=sys.stderr)
     except Exception as exc:  # pragma: no cover
         print(f"TTS failed: {exc}", file=sys.stderr)
 
-
-def speak_verse(verse: Verse) -> None:
+def speak_verse(verse: "Verse") -> None:
     speak(verse.tts_text())
-
 
 # ---------------------------------------------------------------------------
 # Web server (Flask, port 9090)
@@ -315,7 +303,6 @@ HTML = """<!doctype html>
 </html>
 """
 
-
 @app.get("/")
 def index():
     return render_template_string(
@@ -325,7 +312,6 @@ def index():
         count=3,
         audio_url=None,
     )
-
 
 @app.post("/")
 def generate_view():
@@ -348,7 +334,6 @@ def generate_view():
         audio_url=audio_url,
     )
 
-
 @app.get("/audio")
 def audio():
     path = app.config.get("LAST_MP3")
@@ -356,12 +341,11 @@ def audio():
         return send_file(path, mimetype="audio/mpeg")
     return "no audio", 404
 
-
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
-def main(argv: List[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate Edo-style haiku.")
     parser.add_argument("-n", "--count", type=int, default=3,
                         help="number of verses (default: 3)")
@@ -391,7 +375,6 @@ def main(argv: List[str] | None = None) -> int:
         if args.tts:
             speak_verse(v)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
