@@ -7,10 +7,13 @@ Generates haiku-style poetry in the spirit of Edo-period aesthetics:
 - Cutting word (kireji) equivalent
 - mono no aware - the quiet pathos of passing things
 
+TTS uses Microsoft Edge neural TTS via the `edge_tts` package
+(voice: en-US-JennyNeural, rate: -15% slower for a gentle cadence).
+
 Usage:
     python3 edo_poetry.py                   # three verses to stdout
     python3 edo_poetry.py -n 5 --season winter
-    python3 edo_poetry.py --tts             # read aloud via espeak-ng
+    python3 edo_poetry.py --tts             # read one verse aloud via edge-tts
     python3 edo_poetry.py --serve           # web server on port 9090
     python3 edo_poetry.py --verify          # assert 5-7-5, exit 0/1
 """
@@ -18,17 +21,20 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import random
 import subprocess
 import sys
 from dataclasses import dataclass
-from typing import List
+from typing import List, Tuple
 
-# --- Word banks -----------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Word banks: season -> {slot: [(line, kigo)]}.
+# Lines are hand-counted; --verify checks the count at build time.
+# ---------------------------------------------------------------------------
 
-# season -> {open: [(5-syllable line, kigo)], turn: [(7-syllable line, kigo)], close: [(5, kigo)]}
-_SEASONS: dict[str, dict[str, List[tuple[str, str]]]] = {
+_SEASONS: dict[str, dict[str, List[Tuple[str, str]]]] = {
     "spring": {
         "open": [
             ("plum petals falling", "plum petals"),
@@ -88,7 +94,6 @@ _SEASONS: dict[str, dict[str, List[tuple[str, str]]]] = {
 }
 
 _KIREJI = ["-", "..."]
-
 _NOTES = [
     "what blooms must also scatter",
     "all meetings end in parting",
@@ -96,8 +101,6 @@ _NOTES = [
     "frost writes, then erases itself",
     "the blade rusts in the using; so it was made",
 ]
-
-# geisha-style framing lines, spoken before/after each verse
 _GEISHA_INTRO = [
     "A verse for you, if you please.",
     "Listen, just for a moment.",
@@ -111,6 +114,10 @@ _GEISHA_OUTRO = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
 @dataclass(frozen=True)
 class Verse:
     lines: tuple[str, str, str]
@@ -120,20 +127,24 @@ class Verse:
     note: str
 
     def __str__(self) -> str:
-        rendered = [
+        lines = [
             self.lines[0],
             f"{self.lines[1]} {self.kireji}",
             self.lines[2],
         ]
-        return "\n".join(rendered) + f"\n  ({self.season} | kigo: {self.kigo} | {self.note})"
+        return "\n".join(lines) + f"\n  ({self.season} | kigo: {self.kigo} | {self.note})"
 
     def tts_text(self) -> str:
-        """Geisha-style spoken rendering: intro -> verse -> outro."""
+        """Geisha-style spoken rendering: intro -> verse text -> outro."""
         intro = random.choice(_GEISHA_INTRO)
         outro = random.choice(_GEISHA_OUTRO)
         verse_text = "; ".join(self.lines)
         return f"{intro} {verse_text}. {outro}"
 
+
+# ---------------------------------------------------------------------------
+# Generation
+# ---------------------------------------------------------------------------
 
 def generate(season: str | None = None, rng: random.Random | None = None) -> Verse:
     rng = rng or random
@@ -152,17 +163,20 @@ def generate(season: str | None = None, rng: random.Random | None = None) -> Ver
 
 
 def generate_multiple(
-    count: int, season: str | None = None, rng: random.Random | None = None
+    count: int,
+    season: str | None = None,
+    rng: random.Random | None = None,
 ) -> List[Verse]:
     rng = rng or random
     season = season or rng.choice(list(_SEASONS))
     return [generate(season, rng) for _ in range(count)]
 
 
-# --- syllable counting ---------------------------------------------------
+# ---------------------------------------------------------------------------
+# Syllable verification (build-time gate)
+# ---------------------------------------------------------------------------
 
-def syllables(word: str) -> int:
-    """Rough English syllable count."""
+def _syllables(word: str) -> int:
     word = word.lower().strip(".,;:!?'\"-")
     if not word:
         return 0
@@ -179,8 +193,8 @@ def syllables(word: str) -> int:
     return max(count, 1)
 
 
-def line_syllables(line: str) -> int:
-    return sum(syllables(w) for w in line.split())
+def _line_syllables(line: str) -> int:
+    return sum(_syllables(w) for w in line.split())
 
 
 def verify() -> bool:
@@ -189,7 +203,7 @@ def verify() -> bool:
         for slot, entries in slots.items():
             want = 5 if slot in ("open", "close") else 7
             for text, _kigo in entries:
-                got = line_syllables(text)
+                got = _line_syllables(text)
                 if got != want:
                     ok = False
                     print(
@@ -199,34 +213,60 @@ def verify() -> bool:
     return ok
 
 
-# --- TTS ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# TTS - edge-tts neural voices
+# ---------------------------------------------------------------------------
 
-def speak(text: str, voice: str = "en-us+f3", speed: int = 120) -> None:
-    """Speak text via espeak-ng with a gentle, feminine (geisha-style) voice."""
+try:
+    import edge_tts  # type: ignore
+except ImportError:  # pragma: no cover
+    edge_tts = None
+
+_GEISHA_VOICE = "en-US-JennyNeural"
+_GEISHA_RATE = "-15%"
+_TMP_MP3 = "/tmp/tesshin_tts.mp3"
+
+
+async def _synthesize_mp3(text: str) -> None:
+    communicate = edge_tts.Communicate(text, voice=_GEISHA_VOICE, rate=_GEISHA_RATE)
+    await communicate.save(_TMP_MP3)
+
+
+def speak(text: str) -> None:
+    """Synthesize text as MP3 and play via ffplay when available."""
+    if edge_tts is None:
+        print("edge-tts not installed; install it for TTS.", file=sys.stderr)
+        return
     try:
-        subprocess.run(
-            ["espeak-ng", "-v", voice, "-s", str(speed), text],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except FileNotFoundError:
-        print("espeak-ng not found; install it for TTS.", file=sys.stderr)
+        asyncio.run(_synthesize_mp3(text))
+        if subprocess.run(["which", "ffplay"], capture_output=True).returncode == 0:
+            subprocess.run(
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", _TMP_MP3],
+                capture_output=True,
+            )
+        else:
+            print(f"TTS saved to {_TMP_MP3}", file=sys.stderr)
+    except Exception as exc:  # pragma: no cover
+        print(f"TTS failed: {exc}", file=sys.stderr)
 
 
 def speak_verse(verse: Verse) -> None:
     speak(verse.tts_text())
 
 
-# --- web server -----------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Web server (Flask, port 9090)
+# ---------------------------------------------------------------------------
 
-def create_app() -> "Flask":
-    from flask import Flask, render_template_string, request, send_file
+try:
+    from flask import Flask, render_template_string, request, send_file  # type: ignore
+except ImportError:  # pragma: no cover
+    Flask = None  # type: ignore
 
-    app = Flask(__name__)
+app = Flask(__name__)
+app.config["LAST_MP3"] = ""
 
-    HTML = """
-<!doctype html>
+HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -243,7 +283,7 @@ def create_app() -> "Flask":
 </head>
 <body>
 <h1>tesshin</h1>
-<p>Edo-period haiku, spoken in a geisha's voice.</p>
+<p>Edo-period haiku, spoken in a gentle, neural voice.</p>
 <form method="post" action="/">
   <label>Season:
     <select name="season">
@@ -273,53 +313,53 @@ def create_app() -> "Flask":
 {% endif %}
 </body>
 </html>
-    """
-
-    @app.get("/")
-    def index():
-        return render_template_string(
-            HTML, verses=[], season="any", count=3, audio_url=None
-        )
-
-    @app.post("/")
-    def generate_view():
-        season = request.form.get("season", "any")
-        count = int(request.form.get("count", 3))
-        do_tts = request.form.get("tts") == "1"
-        season = None if season == "any" else season
-        verses = generate_multiple(count, season)
-        audio_url = None
-        if do_tts and verses:
-            # concatenate all verses into one TTS utterance
-            full = ". ".join(v.tts_text() for v in verses)
-            out = "/tmp/tesshin_poem.wav"
-            subprocess.run(
-                ["espeak-ng", "-v", "en-us+f3", "-s", "110", "-w", out, full],
-                check=True,
-            )
-            audio_url = "/audio"
-            # save for the audio endpoint
-            app.config["LAST_AUDIO"] = out
-        return render_template_string(
-            HTML, verses=verses, season=season or "any", count=count, audio_url=audio_url
-        )
-
-    @app.get("/audio")
-    def audio():
-        path = app.config.get("LAST_AUDIO")
-        if path and os.path.exists(path):
-            return send_file(path, mimetype="audio/wav")
-        return "no audio", 404
-
-    return app
+"""
 
 
-def serve() -> None:
-    app = create_app()
-    app.run(host="0.0.0.0", port=9090, debug=False)
+@app.get("/")
+def index():
+    return render_template_string(
+        HTML,
+        verses=[],
+        season="any",
+        count=3,
+        audio_url=None,
+    )
 
 
-# --- CLI ------------------------------------------------------------------
+@app.post("/")
+def generate_view():
+    season = request.form.get("season", "any")
+    count = int(request.form.get("count", 3))
+    do_tts = request.form.get("tts") == "1"
+    season = None if season == "any" else season
+    verses = generate_multiple(count, season)
+    audio_url = None
+    if do_tts and verses:
+        full = ". ".join(v.tts_text() for v in verses)
+        asyncio.run(_synthesize_mp3(full))
+        app.config["LAST_MP3"] = _TMP_MP3
+        audio_url = "/audio"
+    return render_template_string(
+        HTML,
+        verses=verses,
+        season=season or "any",
+        count=count,
+        audio_url=audio_url,
+    )
+
+
+@app.get("/audio")
+def audio():
+    path = app.config.get("LAST_MP3")
+    if path and os.path.exists(path):
+        return send_file(path, mimetype="audio/mpeg")
+    return "no audio", 404
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate Edo-style haiku.")
@@ -329,7 +369,7 @@ def main(argv: List[str] | None = None) -> int:
                         help="fix the season (default: any)")
     parser.add_argument("--seed", type=int, help="seed for reproducible output")
     parser.add_argument("--tts", action="store_true",
-                        help="read verses aloud via espeak-ng")
+                        help="read verses aloud via edge-tts")
     parser.add_argument("--serve", action="store_true",
                         help="run web server on port 9090")
     parser.add_argument("--verify", action="store_true",
@@ -340,7 +380,7 @@ def main(argv: List[str] | None = None) -> int:
         return 0 if verify() else 1
 
     if args.serve:
-        serve()
+        app.run(host="0.0.0.0", port=9090, debug=False)
         return 0
 
     rng = random.Random(args.seed)
